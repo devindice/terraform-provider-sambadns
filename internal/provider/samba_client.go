@@ -63,11 +63,17 @@ func (c *SambaClient) CreateRecord(r DNSRecord) error {
 	if err != nil {
 		// Check if record already exists
 		if strings.Contains(err.Error(), "already exist") {
-			// Record exists - check if value matches
-			existing, queryErr := c.QueryRecord(r.Server, r.Zone, r.Name, r.Type)
-			if queryErr == nil && existing != nil && existing.Value == r.Value {
-				// Same value, idempotent success
-				return nil
+			// Record exists - check if our value is among the stored ones
+			// (a name can hold several A/AAAA records, so match by value,
+			// not just the first line)
+			existing, queryErr := c.QueryRecordAll(r.Server, r.Zone, r.Name, r.Type)
+			if queryErr == nil {
+				for _, rec := range existing {
+					if valuesEquivalent(r.Type, rec.Value, r.Value) {
+						// Same value, idempotent success
+						return nil
+					}
+				}
 			}
 			return fmt.Errorf("record already exists with different value")
 		}
@@ -76,8 +82,22 @@ func (c *SambaClient) CreateRecord(r DNSRecord) error {
 	return nil
 }
 
-// QueryRecord reads a DNS record
+// QueryRecord reads a DNS record. When the name holds several records of the
+// same type it returns the first one; use QueryRecordAll for the full RRset.
 func (c *SambaClient) QueryRecord(server, zone, name, recordType string) (*DNSRecord, error) {
+	records, err := c.QueryRecordAll(server, zone, name, recordType)
+	if err != nil {
+		return nil, err
+	}
+	if len(records) == 0 {
+		return nil, nil
+	}
+	return &records[0], nil
+}
+
+// QueryRecordAll reads every record of the given type on a name (the RRset).
+// Returns an empty slice when the name or record does not exist.
+func (c *SambaClient) QueryRecordAll(server, zone, name, recordType string) ([]DNSRecord, error) {
 	args := []string{"dns", "query", server, zone, name, recordType}
 	output, err := c.runCommand(args...)
 	if err != nil {
@@ -89,13 +109,30 @@ func (c *SambaClient) QueryRecord(server, zone, name, recordType string) (*DNSRe
 		return nil, err
 	}
 
-	record, parseErr := parseQueryOutput(output, server, zone, name, recordType)
-	if parseErr != nil {
-		return nil, parseErr
+	return parseQueryOutputAll(output, server, zone, name, recordType)
+}
+
+// ResolveStoredValue finds the server-side stored form of a wanted value on a
+// name (query output can differ in format from the configured value, e.g. TXT
+// quoting or CNAME trailing dots). With strictMatch false — single-value mode —
+// a lone stored record matches even without value equivalence, preserving the
+// historic delete-what-is-there behavior for format-shifted values. Multi-value
+// callers pass strictMatch true so a drifted RRset never matches the wrong
+// record. Returns found=false when nothing matches.
+func (c *SambaClient) ResolveStoredValue(server, zone, name, recordType, want string, strictMatch bool) (string, bool, error) {
+	records, err := c.QueryRecordAll(server, zone, name, recordType)
+	if err != nil {
+		return "", false, err
 	}
-	if record != nil {
+	for _, r := range records {
+		if valuesEquivalent(recordType, r.Value, want) {
+			return r.Value, true, nil
+		}
 	}
-	return record, nil
+	if !strictMatch && len(records) == 1 {
+		return records[0].Value, true, nil
+	}
+	return "", false, nil
 }
 
 // formatTXTForDelete converts TXT value from query format to delete format
@@ -154,18 +191,20 @@ func (c *SambaClient) UpdateRecord(old, new DNSRecord) error {
 	return nil
 }
 
-// parseQueryOutput parses samba-tool dns query output
+// parseQueryOutputAll parses samba-tool dns query output into every record of
+// the requested type (a name can hold a multi-value RRset, e.g. round-robin A).
 // Example output:
 //
 //	Name=*, Records=1, Children=0
 //	  CNAME: target.example.com (flags=600000f0, serial=123, ttl=3600)
 //	  MX: mail.example.com. (10) (flags=f0, serial=0, ttl=900)
-func parseQueryOutput(output, server, zone, name, recordType string) (*DNSRecord, error) {
+func parseQueryOutputAll(output, server, zone, name, recordType string) ([]DNSRecord, error) {
 	lines := strings.Split(output, "\n")
 
-	// Look for the record type line
+	// Look for the record type lines
 	typePrefix := fmt.Sprintf("%s:", strings.ToUpper(recordType))
 
+	var records []DNSRecord
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, typePrefix) {
@@ -209,16 +248,19 @@ func parseQueryOutput(output, server, zone, name, recordType string) (*DNSRecord
 				}
 			}
 
-			return &DNSRecord{
+			records = append(records, DNSRecord{
 				Server: server,
 				Zone:   zone,
 				Name:   name,
 				Type:   strings.ToUpper(recordType),
 				Value:  value,
 				TTL:    ttl,
-			}, nil
+			})
 		}
 	}
 
-	return nil, fmt.Errorf("record type %s not found in output", recordType)
+	if len(records) == 0 {
+		return nil, fmt.Errorf("record type %s not found in output", recordType)
+	}
+	return records, nil
 }
