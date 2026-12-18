@@ -101,7 +101,8 @@ provider "sambadns" {
 | `zone` | string | Yes | DNS zone name |
 | `name` | string | Yes | Record name (`@` for apex, `*` for wildcards) |
 | `type` | string | Yes | Record type (A, AAAA, CNAME, TXT, MX, PTR, SRV, NS) |
-| `value` | string | Yes | Record value (format varies by type) |
+| `value` | string | One of `value`/`values` | Record value (format varies by type) |
+| `values` | set(string) | One of `value`/`values` | All values of the RRset on this name/type (A and AAAA only) — e.g. one IP per node for a round-robin cluster name. The resource owns the whole RRset. |
 
 ### Attributes (Read-only)
 
@@ -125,6 +126,24 @@ resource "sambadns_record" "web" {
   value      = "192.168.1.100"
 }
 ```
+
+### Round-Robin A RRset (multi-node cluster name)
+
+Multiple A records on one name is the RFC-valid way to publish a multi-node
+cluster (multiple CNAMEs on one name is forbidden by RFC 1034 §3.6.2 / RFC 2181
+§10.1). Use `values` so one resource manages the whole RRset:
+
+```hcl
+resource "sambadns_record" "cluster" {
+  dns_server = "dc01.example.com"
+  zone       = "example.com"
+  name       = "myapp"
+  type       = "A"
+  values     = ["192.168.1.101", "192.168.1.102", "192.168.1.103"]
+}
+```
+
+Aliases then point at the cluster name with ordinary single CNAMEs.
 
 ### CNAME Record
 
